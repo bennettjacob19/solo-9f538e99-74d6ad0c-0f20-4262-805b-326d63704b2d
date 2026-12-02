@@ -23,6 +23,7 @@ services:
       SAMPLE_BASE: "http://sample-source:9101"
       SCRAPE_TIMEOUT: "${SCRAPE_TIMEOUT:-5}"
       OPS_SEED: "${OPS_SEED:-1}"
+      HISTORY_LIMIT: "${HISTORY_LIMIT:-100}"
     ports:
       - "${OPS_PORT:-8080}:8080"
     depends_on:

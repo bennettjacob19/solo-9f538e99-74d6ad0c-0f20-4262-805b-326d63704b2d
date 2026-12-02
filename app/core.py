@@ -30,6 +30,19 @@ class RuleError(ValueError):
     """A drop-list could not be parsed."""
 
 
+class RoundLookupError(LookupError):
+    """A requested round sequence is not available."""
+
+    def __init__(self, seq: int, expired: bool = False) -> None:
+        self.seq = seq
+        self.expired = expired
+        super().__init__(
+            f"round {seq} has expired and left the retained history"
+            if expired
+            else f"round {seq} was never published"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Drop rules
 # ---------------------------------------------------------------------------
@@ -281,6 +294,10 @@ class PublishedRound:
     series: frozenset
     admission: Admission
     scraped_count: int
+    # Raw samples exactly as scraped, before that round's drop list.  They are
+    # the only place the pre-drop ("source") label sets survive, so source
+    # tracing must read them; effective samples alone cannot be reversed.
+    raw_samples: Tuple[Sample, ...] = ()
 
     def to_dict(self, preview_limit: int = 100) -> dict:
         return {
@@ -291,12 +308,14 @@ class PublishedRound:
             "rules_text": rules_to_text(self.rules),
             "scraped_count": self.scraped_count,
             "distinct_count": len(self.series),
+            "raw_sample_count": len(self.raw_samples),
             "admission": self.admission.to_dict(preview_limit=preview_limit),
             "samples": [
                 {"name": s.name, "labels": dict(s.labels), "label_text": s.label_text(), "value": s.value}
                 for s in self.samples[:preview_limit]
             ],
             "sample_count": len(self.samples),
+            "raw_samples_truncated": len(self.raw_samples) > preview_limit,
         }
 
 
@@ -323,6 +342,166 @@ class CommitResult:
             "proposed_rules_text": rules_to_text(self.proposed_rules),
             "admission": self.admission.to_dict(preview_limit=preview_limit),
         }
+
+
+# ---------------------------------------------------------------------------
+# Source tracing across two published rounds
+# ---------------------------------------------------------------------------
+
+
+def _source_key(sample: Sample) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
+    """Source identity: metric name plus the sample's *full* label set.
+
+    Sources are identified by the pre-drop labels, i.e. the raw scraped
+    samples, never by the effective (post-drop) external labels.
+    """
+    return (sample.name, tuple(sorted(sample.labels.items())))
+
+
+def _sample_out(sample: Optional[Sample]) -> Optional[dict]:
+    if sample is None:
+        return None
+    return {
+        "name": sample.name,
+        "labels": dict(sample.labels),
+        "label_text": sample.label_text(),
+        "value": sample.value,
+    }
+
+
+@dataclass(frozen=True)
+class SourceTrace:
+    """Where one externally exposed series gets its samples in two rounds.
+
+    ``external_key`` identifies the queried series: metric name plus the
+    effective label set of the earlier round.  Each ``*_entry`` reports the
+    raw sample(s) and the effective sample backing the series in that round.
+    Source presence is judged on the raw samples of the later round, so a
+    re-labelled source (``relabelled``) stays distinct from a source that has
+    vanished (``missing``).
+    """
+
+    earlier_seq: int
+    later_seq: int
+    metric: str
+    external_labels: Tuple[Tuple[str, str], ...]
+    external_label_text: str
+    earlier_external: Optional[Sample]
+    earlier_sources: Tuple[Sample, ...]
+    later_external: Optional[Sample]
+    later_sources: Tuple[Sample, ...]
+    later_status: str  # "same" | "relabelled" | "missing"
+    source_changed: bool
+    later_missing: bool
+    later_new_external: Optional[Sample] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "earlier_seq": self.earlier_seq,
+            "later_seq": self.later_seq,
+            "metric": self.metric,
+            "external_labels": dict(self.external_labels),
+            "external_label_text": self.external_label_text,
+            "source_changed": self.source_changed,
+            "later_missing": self.later_missing,
+            "later_status": self.later_status,
+            "earlier": {
+                "external": _sample_out(self.earlier_external),
+                "sources": [_sample_out(s) for s in self.earlier_sources],
+            },
+            "later": {
+                "external": _sample_out(self.later_external),
+                "new_external": _sample_out(self.later_new_external),
+                "sources": [_sample_out(s) for s in self.later_sources],
+            },
+        }
+
+
+def trace_sources(earlier: "PublishedRound", later: "PublishedRound", external_key: Tuple) -> SourceTrace:
+    """Trace one external series from ``earlier`` into ``later``.
+
+    ``external_key`` is a series key (metric name, sorted effective labels)
+    taken from the earlier round.  The source is the raw sample (or the group
+    of raw samples, under a pre-drop rule set) that produced the series.  In
+    the later round:
+
+    * the same raw source still exists and maps to the same external label
+      set -> ``same``;
+    * the same raw source still exists but now maps to a different external
+      label set -> ``relabelled`` (the new external sample is reported);
+    * the raw source has no sample at all -> ``missing``.
+    """
+    metric, label_pairs = external_key
+    external_labels: Tuple[Tuple[str, str], ...] = tuple(label_pairs)
+    label_text = _label_text(external_labels)
+
+    earlier_effective = [s for s in earlier.samples if _series_key(s) == external_key]
+    if not earlier_effective:
+        raise KeyError(f"series {metric}{label_text} is not part of round {earlier.seq}")
+    # Every admitted round is collision-free, so an effective key maps to
+    # exactly one effective sample and a non-empty group of raw sources.
+    earlier_external = earlier_effective[0]
+    earlier_sources = tuple(s for s in earlier.raw_samples if apply_rules(s, earlier.rules) == earlier_external)
+    if not earlier_sources:
+        # Defensive fallback: a round without stored raw samples (e.g. one
+        # constructed directly in tests) traces via its effective sample.
+        earlier_sources = (earlier_external,)
+
+    later_raw_by_source: Dict[Tuple, List[Sample]] = {}
+    for raw in later.raw_samples:
+        later_raw_by_source.setdefault(_source_key(raw), []).append(raw)
+    surviving: List[Sample] = []
+    for source in earlier_sources:
+        surviving.extend(later_raw_by_source.get(_source_key(source), ()))
+
+    later_external = next((s for s in later.samples if _series_key(s) == external_key), None)
+
+    if not surviving:
+        # Old source has no raw sample at all.  The external series may have
+        # vanished with it, or may still be served by a different raw source.
+        later_status = "missing"
+        later_sources: Tuple[Sample, ...] = ()
+        later_new_external = None
+        source_changed = later_external is not None
+        if later_external is not None:
+            # Surface whichever raw sample now backs the same external label
+            # set, so a source swap is not confused with a plain disappearance.
+            later_sources = tuple(
+                raw for raw in later.raw_samples if _series_key(apply_rules(raw, later.rules)) == external_key
+            )
+    else:
+        # Raw -> effective mapping under the later round's own rules.
+        mapped_keys = {_series_key(apply_rules(s, later.rules)) for s in surviving}
+        later_sources = tuple(surviving)
+        if external_key in mapped_keys:
+            later_status = "same"
+            source_changed = False
+            later_new_external = None
+        else:
+            later_status = "relabelled"
+            source_changed = True
+            new_key = next(iter(mapped_keys)) if len(mapped_keys) == 1 else None
+            later_new_external = (
+                next((s for s in later.samples if _series_key(s) == new_key), None)
+                if new_key is not None
+                else None
+            )
+
+    return SourceTrace(
+        earlier_seq=earlier.seq,
+        later_seq=later.seq,
+        metric=metric,
+        external_labels=external_labels,
+        external_label_text=label_text,
+        earlier_external=earlier_external,
+        earlier_sources=earlier_sources,
+        later_external=later_external,
+        later_sources=later_sources,
+        later_status=later_status,
+        source_changed=source_changed,
+        later_missing=later_status == "missing",
+        later_new_external=later_new_external,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +625,39 @@ class OpsService:
         with self._lock:
             return list(self._history)
 
+    def get_round(self, seq: int) -> PublishedRound:
+        """Return the retained round with sequence ``seq``.
+
+        Raises :class:`RoundLookupError` distinguishing a sequence that was
+        never published from one that aged out of the retained history.
+        """
+        with self._lock:
+            for round_ in self._history:
+                if round_.seq == seq:
+                    return round_
+            if self._history and seq > self._history[0].seq and seq <= self._history[-1].seq:
+                # Inside the observed range but gone: it was compacted away.
+                raise RoundLookupError(seq, expired=True)
+            raise RoundLookupError(seq, expired=bool(self._history) and seq < self._history[0].seq)
+
+    def trace(
+        self, earlier_seq: int, later_seq: int, metric: str, labels: Dict[str, str]
+    ) -> Tuple[SourceTrace, Tuple[PublishedRound, PublishedRound]]:
+        """Run a source-trace query between two retained published rounds.
+
+        Both rounds are snapshotted inside the lock, then the comparison runs
+        on the frozen dataclasses without holding it, so publishing continues
+        normally during the query.  Because the rounds themselves are frozen,
+        a round moved out of history mid-query still produces a full result.
+        """
+        with self._lock:
+            earlier = self.get_round(earlier_seq)
+            later = self.get_round(later_seq)
+        if earlier.seq >= later.seq:
+            raise ValueError("earlier_seq must be strictly smaller than later_seq")
+        external_key = (metric, tuple(sorted(labels.items())))
+        return trace_sources(earlier, later, external_key), (earlier, later)
+
     def quota_preview(self) -> dict:
         """What the next round would share with the two most recent rounds."""
         with self._lock:
@@ -516,6 +728,7 @@ class OpsService:
             series=frozenset(_series_key(s) for s in admission.effective_samples),
             admission=admission,
             scraped_count=scraped_count,
+            raw_samples=tuple(samples),
         )
         self._seq = seq
         self._history.append(round_)
@@ -762,15 +975,18 @@ __all__ = [
     "DropRule",
     "OpsService",
     "PublishedRound",
+    "RoundLookupError",
     "RuleError",
     "RuleSet",
     "SampleConfigError",
     "ScrapeError",
     "ScrapeJob",
+    "SourceTrace",
     "apply_rules",
     "default_scrape",
     "evaluate_round",
     "format_label_text",
     "parse_drop_rules",
     "rules_to_text",
+    "trace_sources",
 ]

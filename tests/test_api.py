@@ -295,3 +295,181 @@ def test_ops_proxy_reset_and_status(ops_client):
     status = client.get("/api/sample/status")
     assert status.status_code == 200
     assert status.get_json()["sample_count"] == len(sample_state.dataset)
+
+
+# ---------------------------------------------------------------------------
+# Source tracing
+# ---------------------------------------------------------------------------
+
+
+def publish_raw(client, sample_state, dataset, drop_rules=None):
+    sample_state.configure({"dataset": dataset})
+    body = {"mode": "trial", "drop_rules": drop_rules or ""}
+    resp = client.post("/api/scrapes", json=body)
+    job = wait_job(client, resp.get_json()["job"]["id"])
+    assert job["status"] == "accepted"
+    return job["result"]["seq"]
+
+
+def test_round_detail_returns_full_round(ops_client):
+    client, _, sample_state = ops_client
+    publish_raw(client, sample_state, [
+        {"name": "m", "labels": {"a": "1"}, "value": 1},
+    ])
+    detail = client.get("/api/rounds/1")
+    assert detail.status_code == 200
+    payload = detail.get_json()["round"]
+    assert payload["seq"] == 1
+    assert payload["raw_sample_count"] == 1
+    assert len(payload["samples"]) == 1
+
+
+def test_round_detail_unknown_and_expired(ops_client):
+    client, service, sample_state = ops_client
+    publish_raw(client, sample_state, [
+        {"name": "m", "labels": {"i": "0"}, "value": 0},
+    ])
+    missing = client.get("/api/rounds/99")
+    assert missing.status_code == 404
+    assert missing.get_json()["code"] == "round_not_found"
+    # Force the only round out of the retained history.
+    service._history_limit = 2
+    for i in range(1, 4):
+        publish_raw(client, sample_state, [
+            {"name": "m", "labels": {"i": str(i)}, "value": i},
+        ])
+    expired = client.get("/api/rounds/1")
+    assert expired.status_code == 404
+    assert expired.get_json()["code"] == "round_expired"
+
+
+def test_source_trace_reports_relabel_and_missing(ops_client):
+    client, _, sample_state = ops_client
+    base = [{"name": "m", "labels": {"instance": "a", "user_id": "u1"}, "value": 1}]
+    publish_raw(client, sample_state, base)  # seq 1, full labels
+
+    # Same raw source, instance dropped in round 2: relabelled, not missing.
+    publish_raw(client, sample_state, base, drop_rules="instance")  # seq 2
+    trace = client.post("/api/source-trace", json={
+        "earlier_seq": 1,
+        "later_seq": 2,
+        "metric": "m",
+        "labels": {"instance": "a", "user_id": "u1"},
+    })
+    assert trace.status_code == 200
+    body = trace.get_json()["trace"]
+    assert body["later_status"] == "relabelled"
+    assert body["source_changed"] is True
+    assert body["later_missing"] is False
+    assert body["later"]["external"] is None
+    assert body["later"]["new_external"]["labels"] == {"user_id": "u1"}
+    assert body["earlier"]["sources"][0]["labels"] == {"instance": "a", "user_id": "u1"}
+
+    # Round 3: under the same drop rule, the raw source (instance a)
+    # disappears and instance b takes over the same dropped external label set.
+    publish_raw(
+        client,
+        sample_state,
+        [{"name": "m", "labels": {"instance": "b", "user_id": "u1"}, "value": 3}],
+        drop_rules="instance",
+    )
+    # Query the dropped-label series that exists in both rounds 2 and 3.
+    trace2 = client.post("/api/source-trace", json={
+        "earlier_seq": 2,
+        "later_seq": 3,
+        "metric": "m",
+        "labels": {"user_id": "u1"},
+    })
+    body2 = trace2.get_json()["trace"]
+    assert body2["later_status"] == "missing"
+    assert body2["later_missing"] is True
+    assert body2["source_changed"] is True
+    assert body2["later"]["new_external"] is None
+    assert len(body2["later"]["sources"]) == 1
+    assert body2["later"]["sources"][0]["labels"] == {"instance": "b", "user_id": "u1"}
+    assert body2["later"]["external"]["value"] == 3
+
+
+def test_source_trace_same_source(ops_client):
+    client, _, sample_state = ops_client
+    publish_raw(client, sample_state, [
+        {"name": "m", "labels": {"a": "1"}, "value": 5},
+    ])
+    publish_raw(client, sample_state, [
+        {"name": "m", "labels": {"a": "1"}, "value": 6},
+    ])
+    body = client.post("/api/source-trace", json={
+        "earlier_seq": 1,
+        "later_seq": 2,
+        "metric": "m",
+        "labels": {"a": "1"},
+    })
+    trace_body = body.get_json()["trace"]
+    assert trace_body["later_status"] == "same"
+    assert trace_body["source_changed"] is False
+    assert trace_body["earlier"]["external"]["value"] == 5
+    assert trace_body["later"]["external"]["value"] == 6
+
+
+def test_source_trace_validates_inputs(ops_client):
+    client, _, sample_state = ops_client
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"a": "1"}, "value": 1}])
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"a": "1"}, "value": 2}])
+
+    bad_order = client.post("/api/source-trace", json={
+        "earlier_seq": 2, "later_seq": 1, "metric": "m", "labels": {},
+    })
+    assert bad_order.status_code == 400
+
+    missing_round = client.post("/api/source-trace", json={
+        "earlier_seq": 1, "later_seq": 40, "metric": "m", "labels": {},
+    })
+    assert missing_round.status_code == 404
+    assert missing_round.get_json()["code"] == "round_not_found"
+
+    unknown_series = client.post("/api/source-trace", json={
+        "earlier_seq": 1, "later_seq": 2, "metric": "m", "labels": {"a": "x"},
+    })
+    assert unknown_series.status_code == 404
+    assert unknown_series.get_json()["code"] == "series_not_in_round"
+
+    bad_labels = client.post("/api/source-trace", json={
+        "earlier_seq": 1, "later_seq": 2, "metric": "m", "labels": {"a": 1},
+    })
+    assert bad_labels.status_code == 400
+
+
+def test_source_trace_expired_round_after_retention_rollover(ops_client):
+    client, service, sample_state = ops_client
+    service._history_limit = 3
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"i": "0"}, "value": 0}])
+    for i in range(1, 5):
+        publish_raw(client, sample_state, [{"name": "m", "labels": {"i": str(i)}, "value": i}])
+    # Round 1 has been compacted away; a fresh query reports it as expired.
+    expired = client.post("/api/source-trace", json={
+        "earlier_seq": 1,
+        "later_seq": 2,
+        "metric": "m",
+        "labels": {"i": "0"},
+    })
+    assert expired.status_code == 404
+    assert expired.get_json()["code"] == "round_expired"
+
+
+def test_source_trace_runs_while_publishing_continues(ops_client):
+    """A trace must not block normal publication."""
+    client, service, sample_state = ops_client
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"a": "1"}, "value": 1}])
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"a": "1"}, "value": 2}])
+
+    # Take the two-round snapshot, then publish before computing the trace:
+    # the query still returns a complete answer and the new round is served.
+    trace, _ = service.trace(1, 2, "m", {"a": "1"})
+    publish_raw(client, sample_state, [{"name": "m", "labels": {"a": "1"}, "value": 3}])
+    assert trace.to_dict()["later_seq"] == 2
+    assert service.served_meta()["seq"] == 3
+    over_http = client.post("/api/source-trace", json={
+        "earlier_seq": 2, "later_seq": 3, "metric": "m", "labels": {"a": "1"},
+    })
+    assert over_http.status_code == 200
+    assert over_http.get_json()["trace"]["later_status"] == "same"

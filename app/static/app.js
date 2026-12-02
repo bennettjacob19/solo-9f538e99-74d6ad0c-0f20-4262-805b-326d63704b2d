@@ -76,6 +76,147 @@
     return String(value).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
   }
 
+  // ---- source tracing ------------------------------------------------------
+
+  function roundOptions(rounds, placeholder) {
+    if (!rounds.length) return `<option value="">${placeholder}</option>`;
+    return `<option value="">${placeholder}</option>` + rounds
+      .map((r) => `<option value="${r.seq}">#${r.seq} · ${r.mode === "trial" ? "试切" : "常规"} · ${r.sample_count} 条样本</option>`)
+      .join("");
+  }
+
+  async function fillTraceSeries() {
+    const sel = $("trace-series");
+    const seq = $("trace-earlier").value;
+    if (!seq) {
+      sel.innerHTML = '<option value="">请先选择较早轮次</option>';
+      return;
+    }
+    const { ok, data } = await api("GET", `/api/rounds/${seq}`);
+    if (!ok || !data || !data.round) {
+      sel.innerHTML = '<option value="">轮次不可读</option>';
+      return;
+    }
+    const samples = data.round.samples || [];
+    sel.innerHTML = samples.length
+      ? samples.map((s) => {
+          const text = `${s.name}${s.label_text}`;
+          return `<option value='${JSON.stringify({ metric: s.name, labels: s.labels }).replace(/'/g, "&#39;")}'>${escapeHtml(text)}</option>`;
+        }).join("")
+      : '<option value="">该轮次没有对外样本</option>';
+  }
+
+  function sampleLine(s) {
+    return s ? `${escapeHtml(s.name)}${escapeHtml(s.label_text)} <b>${s.value}</b>` : '<span class="muted">（无）</span>';
+  }
+
+  function sourceList(samples) {
+    if (!samples || !samples.length) return '<div class="muted">（无样本）</div>';
+    return "<ul>" + samples.map((s) => `<li>${sampleLine(s)}</li>`).join("") + "</ul>";
+  }
+
+  const STATUS_TEXT = {
+    same: ["来源未换", "ok"],
+    relabelled: ["来源仍在，但对外标签已变（换标签）", "warn"],
+    missing: ["后一轮缺样：来源已消失", "bad"],
+  };
+
+  function renderTrace(data) {
+    const t = data.trace;
+    const [statusText, statusCls] = STATUS_TEXT[t.later_status] || [t.later_status, "warn"];
+    const verdict = t.source_changed
+      ? (t.later_missing ? "来源已换（旧来源消失）" : "来源已换")
+      : "来源未换";
+    let html = `<div class="trace-head">
+        <span class="badge ${statusCls}">${statusText}</span>
+        <span class="badge ${t.source_changed ? "rejected" : "accepted"}">结论：${verdict}</span>
+        <span class="meta">查询时序 <code>${escapeHtml(t.metric)}${escapeHtml(t.external_label_text)}</code> · 轮次 #${t.earlier_seq} → #${t.later_seq}</span>
+      </div>
+      <div class="grid two trace-grid">
+        <div class="panel">
+          <h3>较早轮次 #${t.earlier_seq} 的供数</h3>
+          <div class="kv">对外时序：</div><div class="mono-cell">${sampleLine(t.earlier.external)}</div>
+          <div class="kv">原始来源（删标前完整标签，共 ${t.earlier.sources.length} 条）：</div>${sourceList(t.earlier.sources)}
+        </div>
+        <div class="panel">
+          <h3>较晚轮次 #${t.later_seq} 的供数</h3>
+          <div class="kv">同一对外时序：</div><div class="mono-cell">${sampleLine(t.later.external)}</div>`;
+    if (t.later_status === "relabelled") {
+      html += `<div class="line warn">旧来源仍有样本，但改用别的对外标签：</div>
+        <div class="mono-cell">${sampleLine(t.later.new_external)}</div>
+        <div class="kv">对应的原始来源（共 ${t.later.sources.length} 条）：</div>${sourceList(t.later.sources)}`;
+    } else if (t.later_status === "missing") {
+      html += `<div class="line bad">较早轮次的来源在本轮没有任何原始样本（与“换标签”区分）。</div>`;
+      if (t.later.external) {
+        html += `<div class="kv">该对外时序由其它来源供数：</div>${sourceList(t.later.sources)}`;
+      }
+    } else {
+      html += `<div class="kv">原始来源（共 ${t.later.sources.length} 条）：</div>${sourceList(t.later.sources)}`;
+    }
+    html += `</div></div>`;
+    return html;
+  }
+
+  async function runTrace() {
+    const out = $("trace-result");
+    const earlierSeq = Number($("trace-earlier").value);
+    const laterSeq = Number($("trace-later").value);
+    const seriesRaw = $("trace-series").value;
+    if (!earlierSeq || !laterSeq) {
+      out.className = "trace-result";
+      out.innerHTML = '<div class="line bad">请先选择两个轮次。</div>';
+      return;
+    }
+    if (earlierSeq >= laterSeq) {
+      out.className = "trace-result";
+      out.innerHTML = '<div class="line bad">较早轮次必须严格小于较晚轮次。</div>';
+      return;
+    }
+    let target;
+    try { target = JSON.parse(seriesRaw); } catch (e) {
+      out.className = "trace-result";
+      out.innerHTML = '<div class="line bad">请选择一个对外时序。</div>';
+      return;
+    }
+    out.className = "trace-result";
+    out.innerHTML = '<div class="line warn">正在追溯两轮的原始样本… 期间发布照常进行。</div>';
+    const { ok, status, data } = await api("POST", "/api/source-trace", {
+      earlier_seq: earlierSeq,
+      later_seq: laterSeq,
+      metric: target.metric,
+      labels: target.labels,
+    });
+    if (!ok) {
+      const code = data && data.code;
+      const msg = code === "round_expired"
+        ? `轮次 #${data.seq} 已过期并移出历史，查询不到该轮数据。`
+        : (data && data.error) || `HTTP ${status}`;
+      out.className = "trace-result";
+      out.innerHTML = `<div class="line bad">${escapeHtml(msg)}</div>`;
+      return;
+    }
+    out.className = "trace-result";
+    out.innerHTML = renderTrace(data);
+  }
+
+  function syncTraceControls() {
+    const rounds = (state && state.history) || [];
+    const earlierSel = $("trace-earlier");
+    const laterSel = $("trace-later");
+    const prevEarlier = earlierSel.value;
+    const prevLater = laterSel.value;
+    earlierSel.innerHTML = roundOptions(rounds, "选择较早轮次");
+    laterSel.innerHTML = roundOptions(rounds, "选择较晚轮次");
+    if ([...earlierSel.options].some((o) => o.value === prevEarlier)) earlierSel.value = prevEarlier;
+    if ([...laterSel.options].some((o) => o.value === prevLater)) laterSel.value = prevLater;
+    $("trace-hint").textContent = rounds.length >= 2
+      ? "轮次按发布时间倒序展示；较早轮次的序号必须小于较晚轮次。"
+      : "先在上方完成至少两轮发布，再选择轮次与时序。";
+  }
+
+  $("trace-earlier").addEventListener("change", fillTraceSeries);
+  $("btn-trace").addEventListener("click", runTrace);
+
   function renderState(s) {
     state = s;
     $("chip-limit").textContent = s.limit;
@@ -126,6 +267,7 @@
 
     renderJobs(s.jobs || []);
     syncRulesFromState();
+    syncTraceControls();
   }
 
   function renderJobs(jobs) {

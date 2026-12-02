@@ -86,7 +86,30 @@ http_requests_total: session_id
 
   <section class="card">
     <div class="card-head">
-      <h2>3 · 样例源</h2>
+      <h2>3 · 换源查询</h2>
+      <p>监控值突然跳变时，确认同名同标签的对外时序是否换了原始来源。选两个已发布轮次（较早 / 较晚），再指定较早一轮的一个对外时序；按指标名与删标前完整标签识别来源，逐轮追溯各自的原始标签与值。查询在后台对已冻结的轮次快照计算，期间发布照常进行。</p>
+    </div>
+    <div class="panel">
+      <div class="row trace-controls">
+        <label>较早轮次
+          <select id="trace-earlier"></select>
+        </label>
+        <label>较晚轮次
+          <select id="trace-later"></select>
+        </label>
+        <label class="grow">对外时序（取自较早轮次）
+          <select id="trace-series"></select>
+        </label>
+        <button id="btn-trace" class="primary">查询换源情况</button>
+      </div>
+      <p class="hint" id="trace-hint">先在上方完成至少两轮发布，再选择轮次与时序。</p>
+      <div id="trace-result" class="trace-result empty">尚未查询</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>4 · 样例源</h2>
       <p>本地样例支持更换数据、延迟响应或制造失败，用于验证等待与失败时的供数行为。</p>
     </div>
     <div class="grid two">

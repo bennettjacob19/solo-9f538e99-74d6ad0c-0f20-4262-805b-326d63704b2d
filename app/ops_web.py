@@ -9,7 +9,15 @@ from typing import Optional
 
 from flask import Flask, Response, jsonify, render_template, request
 
-from .core import OpsService, RuleError, SampleConfigError, ScrapeError, parse_drop_rules, rules_to_text
+from .core import (
+    OpsService,
+    RoundLookupError,
+    RuleError,
+    SampleConfigError,
+    ScrapeError,
+    parse_drop_rules,
+    rules_to_text,
+)
 
 
 def create_app(service: Optional[OpsService] = None) -> Flask:
@@ -21,6 +29,7 @@ def create_app(service: Optional[OpsService] = None) -> Flask:
             sample_url=os.environ.get("SAMPLE_URL", "http://sample-source:9101/metrics"),
             scrape_timeout=float(os.environ.get("SCRAPE_TIMEOUT", "5")),
             sample_base=os.environ.get("SAMPLE_BASE") or None,
+            history_limit=int(os.environ.get("HISTORY_LIMIT", "100")),
         )
     app.config["service"] = service
 
@@ -49,6 +58,71 @@ def create_app(service: Optional[OpsService] = None) -> Flask:
     @app.get("/api/rounds")
     def rounds():
         return jsonify({"rounds": [r.to_dict() for r in reversed(service.history())]})
+
+    @app.get("/api/rounds/<int:seq>")
+    def round_detail(seq):
+        try:
+            round_ = service.get_round(seq)
+        except RoundLookupError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "code": "round_expired" if exc.expired else "round_not_found",
+                        "seq": seq,
+                    }
+                ),
+                404,
+            )
+        # Full (untruncated) round so the UI can list every external series.
+        return jsonify({"round": round_.to_dict(preview_limit=10_000)})
+
+    @app.post("/api/source-trace")
+    def source_trace():
+        """Trace one external series from an earlier round into a later one."""
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "JSON object expected"}), 400
+        try:
+            earlier_seq = int(payload["earlier_seq"])
+            later_seq = int(payload["later_seq"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"error": "earlier_seq and later_seq must be integers"}), 400
+        if earlier_seq >= later_seq:
+            return jsonify({"error": "earlier_seq must be strictly smaller than later_seq"}), 400
+        metric = payload.get("metric")
+        labels = payload.get("labels", {})
+        if not isinstance(metric, str) or not metric:
+            return jsonify({"error": "metric is required"}), 400
+        if not isinstance(labels, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items()):
+            return jsonify({"error": "labels must be an object of string pairs"}), 400
+        try:
+            trace, rounds_pair = service.trace(earlier_seq, later_seq, metric, labels)
+        except RoundLookupError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "code": "round_expired" if exc.expired else "round_not_found",
+                        "seq": exc.seq,
+                    }
+                ),
+                404,
+            )
+        except KeyError as exc:
+            return jsonify({"error": str(exc).strip("'"), "code": "series_not_in_round"}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        earlier, later = rounds_pair
+        return jsonify(
+            {
+                "trace": trace.to_dict(),
+                "rounds": {
+                    "earlier": {"seq": earlier.seq, "published_at": earlier.published_at, "retained": True},
+                    "later": {"seq": later.seq, "published_at": later.published_at, "retained": True},
+                },
+            }
+        )
 
     @app.post("/api/scrapes")
     def start_scrape():
